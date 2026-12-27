@@ -53,7 +53,7 @@
 <body>
 <main>
   <h1>Удалить oauth из authorities</h1>
-  <p class="muted">Убирает сервисный аккаунт из active и posting вашего аккаунта Golos и, по желанию, обнуляет маршруты вывода Силы Голоса на чужие аккаунты.</p>
+  <p class="muted">Убирает сервисный аккаунт из active и posting вашего аккаунта Golos и, по желанию, обнуляет маршруты вывода Силы Голоса на чужие аккаунты и отменяет вывод из сейфа.</p>
 
   <div class="card warn">
     <p><strong>Как это работает.</strong> Ключ не покидает эту страницу: транзакция подписывается в браузере и отправляется напрямую на ноду блокчейна. Страница не обращается ни к каким другим серверам, библиотека golos-lib-js встроена в файл.</p>
@@ -79,6 +79,7 @@
       <tr><th>owner</th><td id="stOwner"></td></tr>
       <tr><th>Маршруты вывода СГ</th><td id="stRoutes"></td></tr>
       <tr><th>Понижение СГ</th><td id="stPowerdown"></td></tr>
+      <tr><th>Вывод из сейфа</th><td id="stSavings"></td></tr>
     </table>
   </div>
 
@@ -104,7 +105,7 @@
 (function () {
   'use strict';
   var $ = function (id) { return document.getElementById(id); };
-  var state = null; // { acc, routes, service }
+  var state = null; // { acc, routes, savings, incomplete, service }
 
   function el(tag, text, cls) {
     var e = document.createElement(tag);
@@ -174,14 +175,22 @@
     if (!service) throw new Error('Укажите аккаунт, который нужно удалить');
     var accs = await golos.api.getAccountsAsync([name]);
     if (!accs || !accs[0]) throw new Error('Аккаунт «' + name + '» не найден');
-    var routes = [];
+    var routes = [], savings = [], incomplete = false;
     try {
       routes = await golos.api.sendAsync('database_api', { method: 'get_withdraw_routes', params: [name, 'outgoing'] });
     } catch (e) {
-      log('Не удалось получить маршруты вывода: ' + errText(e), 'bad');
+      incomplete = true;
+      log('Не удалось получить маршруты вывода: ' + errText(e) + '. Нажмите «Проверить аккаунт» ещё раз.', 'bad');
+    }
+    try {
+      savings = await golos.api.sendAsync('database_api', { method: 'get_savings_withdraw_from', params: [name] });
+    } catch (e) {
+      incomplete = true;
+      savings = null;
+      log('Не удалось получить заявки на вывод из сейфа: ' + errText(e) + '. Нажмите «Проверить аккаунт» ещё раз.', 'bad');
     }
     routes = (routes || []).filter(function (r) { return r.from_account === name; });
-    state = { acc: accs[0], routes: routes, service: service };
+    state = { acc: accs[0], routes: routes, savings: savings, incomplete: incomplete, service: service };
     return state;
   }
 
@@ -208,6 +217,18 @@
     } else {
       tdP.appendChild(el('span', 'не идёт', 'good'));
     }
+
+    var tdS = $('stSavings'); tdS.textContent = '';
+    if (!state.savings) tdS.appendChild(el('span', 'не удалось проверить', 'bad'));
+    else if (!state.savings.length) tdS.appendChild(el('span', 'нет', 'good'));
+    (state.savings || []).forEach(function (w) {
+      var foreign = w.to !== acc.name;
+      var d = el('div');
+      d.appendChild(el('span', w.amount + ' → ', foreign ? 'bad' : ''));
+      d.appendChild(el('code', w.to, foreign ? 'bad' : ''));
+      d.appendChild(el('span', ', исполнится ' + w.complete.replace('T', ' ') + ' UTC', 'muted'));
+      tdS.appendChild(d);
+    });
     $('stateCard').classList.remove('hidden');
 
     var box = $('actions'); box.textContent = '';
@@ -232,8 +253,12 @@
       any = true;
       box.appendChild(checkbox('actStop', 'Остановить понижение Силы Голоса', false));
     }
+    (state.savings || []).forEach(function (w) {
+      any = true;
+      box.appendChild(checkbox('actSav' + w.request_id, 'Отменить вывод из сейфа: ' + w.amount + ' на ' + w.to, w.to !== acc.name));
+    });
     $('actionCard').classList.toggle('hidden', !any);
-    if (!any) log('Делать нечего: аккаунт чист.', 'good');
+    if (!any && !state.incomplete) log('Делать нечего: аккаунт чист.', 'good');
   }
 
   function checkbox(id, text, checked) {
@@ -284,7 +309,8 @@
     try {
       var want = {
         auth: isChecked('actAuth'), stop: isChecked('actStop'),
-        routes: state.routes.filter(function (r, i) { return isChecked('actRoute' + i); }).map(function (r) { return r.to_account; })
+        routes: state.routes.filter(function (r, i) { return isChecked('actRoute' + i); }).map(function (r) { return r.to_account; }),
+        savings: (state.savings || []).filter(function (w) { return isChecked('actSav' + w.request_id); }).map(function (w) { return w.request_id; })
       };
       // Reload so that we edit the authorities as they are right now, not as they were when checked.
       await loadState();
@@ -313,6 +339,12 @@
       if (want.stop && parseFloat(acc.vesting_withdraw_rate) > 0) {
         ops.push(['withdraw_vesting', { account: acc.name, vesting_shares: '0.000000 GESTS' }]);
       }
+      if (want.savings.length && !state.savings) throw new Error('Не удалось перечитать заявки из сейфа. Ничего не отправлено, попробуйте ещё раз.');
+      (state.savings || []).forEach(function (w) {
+        if (want.savings.indexOf(w.request_id) !== -1) {
+          ops.push(['cancel_transfer_from_savings', { from: acc.name, request_id: w.request_id }]);
+        }
+      });
       if (!ops.length) throw new Error('Ничего не выбрано');
 
       log('Подписываю ' + key.role + '-ключом и отправляю: ' + ops.map(function (o) { return o[0]; }).join(', ') + ' …');
@@ -324,6 +356,10 @@
       await loadState(); render();
       var left = hasService(state.acc.active, service) || hasService(state.acc.posting, service);
       log(left ? 'Проверка: ' + service + ' всё ещё в authorities!' : 'Проверка: ' + service + ' в active и posting больше нет.', left ? 'bad' : 'good');
+      if (want.savings.length && state.savings) {
+        var still = state.savings.filter(function (w) { return want.savings.indexOf(w.request_id) !== -1; }).length;
+        log(still ? 'Проверка: не отменено заявок из сейфа: ' + still : 'Проверка: выбранные заявки из сейфа отменены.', still ? 'bad' : 'good');
+      }
     } catch (e) {
       log('Ошибка: ' + errText(e), 'bad');
     } finally {
